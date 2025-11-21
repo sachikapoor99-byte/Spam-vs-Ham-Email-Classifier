@@ -1,0 +1,360 @@
+---
+title: "Spam vs Ham Email Classifier (Memory-Efficient)"
+author: "Sachi Kapoor"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+
+# Load required packages
+library(tm)
+library(e1071)
+library(dplyr)
+library(ggplot2)
+library(tibble)
+```
+
+# 1. Introduction
+
+In this project, I build a **spam vs ham (non-spam) email classifier**
+using the SpamAssassin public corpus.
+
+Because Posit Cloud has limited memory, I use a **smaller sample of emails**
+and a **reduced vocabulary** (only frequent words) to keep the
+document–term matrix compact and avoid crashing.
+
+Main steps:
+
+1. Load labeled emails (spam and ham).
+2. Take a manageable sample of emails from each class.
+3. Clean and tokenize the text.
+4. Build a reduced document–term matrix using only frequent words.
+5. Train a Naive Bayes classifier.
+6. Evaluate performance on a test set.
+7. Classify a few new messages.
+
+# 2. Load the SpamAssassin Data
+
+From the SpamAssassin public corpus I downloaded:
+
+- `20030228_easy_ham.tar.bz2`
+- `20030228_spam.tar.bz2`
+
+In this Posit project I extracted them into a `Data/` folder so the
+structure is:
+
+- `Data/easy_ham/`
+- `Data/spam/`
+
+Each folder contains many raw email files.
+
+```{r load-data}
+# Folders that contain the unzipped emails
+ham_dir  <- "Data/easy_ham"
+spam_dir <- "Data/spam"
+
+# Quick check: how many files do we have in each folder?
+length(list.files(ham_dir))
+length(list.files(spam_dir))
+
+# Helper function to read all files from a folder into a data frame
+read_email_folder <- function(path, label) {
+  files <- list.files(path, full.names = TRUE)
+
+  texts <- lapply(files, function(f) {
+    # Some files may fail to read; use tryCatch to avoid stopping
+    tryCatch(
+      paste(readLines(f, warn = FALSE, encoding = "latin1"), collapse = " "),
+      error = function(e) NA_character_
+    )
+  })
+
+  tibble(
+    text  = unlist(texts),
+    label = label
+  ) %>%
+    dplyr::filter(!is.na(text))
+}
+
+ham_df  <- read_email_folder(ham_dir,  "ham")
+spam_df <- read_email_folder(spam_dir, "spam")
+
+emails_raw <- dplyr::bind_rows(ham_df, spam_df)
+
+dim(emails_raw)
+head(emails_raw)
+table(emails_raw$label)
+```
+
+# 3. Take a Smaller Sample to Save Memory
+
+Using all emails can make the term matrix huge. For this assignment, a
+sample of a few hundred emails per class is enough to demonstrate the
+classifier.
+
+Here I sample **up to 300 ham and 300 spam** using base R; this avoids
+any tricky dplyr evaluation issues and keeps memory use low.
+
+```{r sample-emails}
+set.seed(123)
+
+max_n <- 300
+
+# Sample ham
+if (nrow(ham_df) > max_n) {
+  ham_small <- ham_df[sample(nrow(ham_df), max_n), ]
+} else {
+  ham_small <- ham_df
+}
+
+# Sample spam
+if (nrow(spam_df) > max_n) {
+  spam_small <- spam_df[sample(nrow(spam_df), max_n), ]
+} else {
+  spam_small <- spam_df
+}
+
+emails_small <- dplyr::bind_rows(ham_small, spam_small)
+
+dim(emails_small)
+table(emails_small$label)
+```
+
+All subsequent analysis uses `emails_small`, which is much lighter in
+memory than the full corpus.
+
+# 4. Create a Corpus and Clean the Text
+
+Next, I convert the sampled emails into a **tm corpus** and apply basic
+pre-processing:
+
+- Convert to lowercase  
+- Remove numbers  
+- Remove punctuation  
+- Remove extra whitespace  
+
+I **keep stopwords** (common words like "the" and "and") to ensure
+short messages still have some tokens.
+
+```{r corpus-clean}
+if (nrow(emails_small) == 0) {
+  stop("No emails are available after sampling.")
+}
+
+corpus <- VCorpus(VectorSource(emails_small$text))
+
+clean_corpus <- corpus %>%
+  tm_map(content_transformer(tolower)) %>%
+  tm_map(removeNumbers) %>%
+  tm_map(removePunctuation) %>%
+  tm_map(stripWhitespace)
+
+length(clean_corpus)
+```
+
+# 5. Build a Reduced Document–Term Matrix
+
+First, I build a full DocumentTermMatrix just to compute term
+frequencies. Then I keep only **frequent terms** (words that appear in
+at least 15 emails). This dramatically reduces the number of columns and
+saves memory.
+
+```{r dtm-reduced}
+# Full DTM (used only to find frequent terms)
+dtm_full <- DocumentTermMatrix(clean_corpus)
+
+dtm_full
+```
+
+```{r frequent-terms}
+# Keep only terms that appear in at least 15 emails
+freq_terms <- findFreqTerms(dtm_full, lowfreq = 15)
+length(freq_terms)  # number of terms we keep
+
+# If, for some reason, there are no frequent terms (very tiny sample),
+# fall back to using all terms.
+if (length(freq_terms) == 0) {
+  freq_terms <- Terms(dtm_full)
+}
+head(freq_terms)
+```
+
+```{r dtm-final}
+# Build a smaller DTM using only the frequent terms
+dtm <- DocumentTermMatrix(
+  clean_corpus,
+  control = list(dictionary = freq_terms)
+)
+
+dtm
+```
+
+# 6. Convert the DTM to a Data Frame
+
+Now I convert the reduced DTM to a matrix and then a data frame, and add
+the `label` column.
+
+```{r dtm-to-dataframe}
+dtm_mat <- as.matrix(dtm)
+dtm_df  <- as.data.frame(dtm_mat)
+
+# Attach labels (one per email)
+dtm_df$label <- emails_small$label
+
+# Check class balance in the reduced data
+table(dtm_df$label)
+```
+
+# 7. Train/Test Split
+
+I randomly split the data into **70% training** and **30% test** sets.
+
+```{r train-test-split}
+set.seed(123)
+
+n <- nrow(dtm_df)
+train_idx <- sample(seq_len(n), size = floor(0.7 * n))
+
+train_df <- dtm_df[train_idx, ]
+test_df  <- dtm_df[-train_idx, ]
+
+# Separate predictors and labels
+train_x <- train_df %>% dplyr::select(-label)
+train_y <- train_df$label
+
+test_x  <- test_df %>% dplyr::select(-label)
+test_y  <- test_df$label
+
+dim(train_x)
+dim(test_x)
+```
+
+# 8. Train Naive Bayes Classifier
+
+I train a Naive Bayes classifier using the `naiveBayes()` function from
+the **e1071** package.
+
+```{r train-model}
+nb_model <- naiveBayes(x = train_x, y = train_y, laplace = 1)
+
+nb_model
+```
+
+# 9. Evaluate on the Test Set
+
+To evaluate the classifier, I predict the labels for the test set and
+compute a confusion matrix and overall accuracy.
+
+```{r evaluate}
+test_pred <- predict(nb_model, newdata = test_x)
+
+conf_mat <- table(
+  Actual    = test_y,
+  Predicted = test_pred
+)
+conf_mat
+```
+
+```{r accuracy}
+accuracy <- sum(test_pred == test_y) / length(test_y)
+accuracy
+```
+
+I also compute the **misclassification rate**:
+
+```{r error-rate}
+error_rate <- 1 - accuracy
+error_rate
+```
+
+And simple precision and recall for the *spam* class, with safeguards
+in case a class is missing from the test set.
+
+```{r precision-recall}
+# Safely extract counts even if some cells are missing
+get_cell <- function(cm, r, c) {
+  if (r %in% rownames(cm) && c %in% colnames(cm)) {
+    cm[r, c]
+  } else {
+    0
+  }
+}
+
+tp <- get_cell(conf_mat, "spam", "spam")
+fp <- get_cell(conf_mat, "ham",  "spam")
+fn <- get_cell(conf_mat, "spam", "ham")
+
+precision_spam <- ifelse(tp + fp > 0, tp / (tp + fp), NA_real_)
+recall_spam    <- ifelse(tp + fn > 0, tp / (tp + fn), NA_real_)
+
+precision_spam
+recall_spam
+```
+
+# 10. Classify New Emails
+
+Finally, I classify a few new example messages to see how the model
+behaves on text that was not part of the training data.
+
+```{r new-messages}
+new_texts <- c(
+  "Congratulations! You have won a free prize. Click here to claim now!!!",
+  "Hi, just checking if we are still on for our meeting tomorrow.",
+  "Limited time offer on cheap medications, no prescription needed."
+)
+
+new_corpus <- VCorpus(VectorSource(new_texts)) %>%
+  tm_map(content_transformer(tolower)) %>%
+  tm_map(removeNumbers) %>%
+  tm_map(removePunctuation) %>%
+  tm_map(stripWhitespace)
+
+# Use the same frequent terms as in the training DTM
+new_dtm <- DocumentTermMatrix(
+  new_corpus,
+  control = list(dictionary = Terms(dtm))
+)
+
+new_mat <- as.data.frame(as.matrix(new_dtm))
+
+# Ensure columns align with training predictors
+missing_cols <- setdiff(colnames(train_x), colnames(new_mat))
+for (mc in missing_cols) {
+  new_mat[[mc]] <- 0
+}
+new_mat <- new_mat[, colnames(train_x)]
+
+new_pred <- predict(nb_model, newdata = new_mat)
+
+tibble(
+  text = new_texts,
+  predicted_label = new_pred
+)
+```
+
+# 11. Discussion and Conclusion
+
+By **sampling** a limited number of emails per class and restricting the
+vocabulary to **frequent terms only**, I was able to:
+
+- Fit a Naive Bayes spam–ham classifier in Posit Cloud without running
+  out of memory.
+- Achieve an accuracy of about `r round(accuracy, 3)` on the test set.
+- See reasonable precision and recall for the spam class.
+
+For future work, I could:
+
+- Try different thresholds for frequent terms (e.g., lowfreq = 10 or 20).
+- Compare Naive Bayes with other models such as logistic regression or SVM.
+- Use TF-IDF weights instead of raw term counts.
+- Experiment with additional features (e.g., email subject length, presence
+  of certain keywords, etc.).
